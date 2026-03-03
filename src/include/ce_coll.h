@@ -44,6 +44,12 @@ struct alignas(16) ncclCeCollArgs {
   struct ncclDevrWindow* recvWin;
   void* collApiEventHandle;  // Parent API event handle for profiler hierarchy
   void* ceCollProfHandle;     // CE collective profiler event handle
+  // For AlltoAllv variable-length support (MPI_Alltoallv style)
+  const size_t* sendcounts;
+  const size_t* senddispls;
+  const size_t* recvcounts;
+  const size_t* recvdispls;
+  const size_t* recvdispls_at_peers;  // optional: recvdispls_at_peers[d] = where peer d stores data from this rank
 };
 
 struct ncclCeBatchOpsParams {
@@ -65,7 +71,11 @@ ncclResult_t ncclCeInit(struct ncclComm* comm);
 
 ncclResult_t ncclCeFinalize(struct ncclComm* comm);
 
-ncclResult_t ncclMemOpSync(struct ncclComm* comm, cudaStream_t stream, void* ceCollHandle);
+ncclResult_t ncclCeInitBatchOpsParams(struct ncclCeBatchOpsParams* params, int nRanks);
+
+void ncclCeFreeBatchOpsParams(struct ncclCeBatchOpsParams* params);
+
+ncclResult_t ncclMemOpSync(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
 
 ncclResult_t ncclLaunchCeColl(struct ncclComm* comm, struct ncclKernelPlan* plan);
 
@@ -76,4 +86,6 @@ ncclResult_t ncclCeScatter(struct ncclComm* comm, struct ncclCeCollArgs* args, c
 ncclResult_t ncclCeGather(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
 
 ncclResult_t ncclCeAlltoAll(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
+
+ncclResult_t ncclCeAlltoAllv(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream);
 #endif /* NCCL_CE_COLL_H_ */

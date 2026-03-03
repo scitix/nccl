@@ -491,6 +491,48 @@ ncclResult_t pncclAlltoAll(const void* sendbuff, void* recvbuff, size_t count,
     ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream);
 
 /*
+ * All-to-All Variable (MPI_Alltoallv style)
+ *
+ * Each device sends variable amounts of data to all other devices and receives
+ * variable amounts from all other devices. Data layout is specified by explicit
+ * displacement arrays.
+ *
+ * Compatible with PyTorch's all_to_all_single interface and MPI_Alltoallv.
+ *
+ * sendcounts: Array of length nranks specifying the number of elements
+ *             to send to each rank. If NULL, data is split equally.
+ * senddispls: Array of length nranks specifying the displacement (offset in elements)
+ *             in sendbuff from which to take data for each rank.
+ *             If NULL, data is assumed to be contiguously packed.
+ * recvcounts: Array of length nranks specifying the number of elements
+ *             to receive from each rank. If NULL, data is split equally.
+ * recvdispls: Array of length nranks specifying the displacement (offset in elements)
+ *             in recvbuff where to place data from each rank.
+ *             If NULL, data is assumed to be contiguously packed.
+ * recvdispls_at_peers: Optional. If non-NULL, array of length nranks:
+ *             recvdispls_at_peers[d] = offset (elements) in rank d's recvbuff where
+ *             rank d stores data from this rank. CE uses this to avoid allgather;
+ *             if NULL, CE allgathers recvdispls internally.
+ *
+ * Data sent to rank j is taken from sendbuff at offset:
+ *   senddispls[j] * sizeof(datatype)  (or sum(sendcounts[0..j-1]) if senddispls is NULL)
+ * Data received from rank i is placed at offset:
+ *   recvdispls[i] * sizeof(datatype)  (or sum(recvcounts[0..i-1]) if recvdispls is NULL)
+ */
+ncclResult_t  ncclAlltoAllv(const void* sendbuff,
+    const size_t* sendcounts, const size_t* senddispls,
+    void* recvbuff,
+    const size_t* recvcounts, const size_t* recvdispls,
+    const size_t* recvdispls_at_peers,
+    ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream);
+ncclResult_t pncclAlltoAllv(const void* sendbuff,
+    const size_t* sendcounts, const size_t* senddispls,
+    void* recvbuff,
+    const size_t* recvcounts, const size_t* recvdispls,
+    const size_t* recvdispls_at_peers,
+    ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream);
+
+/*
  * Gather
  *
  * Each rank sends count elements from sendbuff to the root rank.

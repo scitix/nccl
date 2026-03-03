@@ -7,9 +7,11 @@
 #include "comm.h"
 #include "register_inline.h"
 #include <cuda.h>
+#include <cstring>
 #include "cudawrap.h"
 #include "ce_coll.h"
 #include "alloc.h"
+#include "bootstrap.h"
 
 // Static constant for graph synchronization
 static const uint32_t GRAPH_SYNC_VALUE = 1;
@@ -88,6 +90,7 @@ bool ncclCeImplemented(ncclFunc_t coll, int/*ncclDevRedOp_t*/ red, ncclDataType_
     switch (coll) {
     case ncclFuncAllGather:
     case ncclFuncAlltoAll:
+    case ncclFuncAlltoAllv:
     case ncclFuncScatter:
     case ncclFuncGather:
       return true;
@@ -103,18 +106,22 @@ bool ncclCeAvailable(struct ncclComm* comm, ncclFunc_t coll, int/*ncclDevRedOp_t
     TRACE(NCCL_TUNING, "Skipping CE collective: not implemented");
     return false;
   }
+
   if (comm->nNodes > 1) {
     TRACE(NCCL_TUNING, "Skipping CE collective: comm is not a single node");
     return false;
   }
+
   if (!comm->symmetricSupport) {
     TRACE(NCCL_TUNING, "Skipping CE collective: symmetric support is not enabled");
     return false;
   }
+
   if (winRegType != ncclSymSendRegRecvReg && winRegType != ncclSymSendNonregRecvReg) {
     TRACE(NCCL_TUNING, "Skipping CE collective: window registration type %d is not supported", winRegType);
     return false;
   }
+
   return true;
 }
 
@@ -549,6 +556,118 @@ fail:
   goto exit;
 }
 
+ncclResult_t ncclCeAlltoAllv(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream) {
+  ncclResult_t ret = ncclSuccess;
+
+  // Get counts and displacements for variable-length all-to-all
+  const size_t* sendcounts = args->sendcounts;
+  const size_t* senddispls = args->senddispls;
+  const size_t* recvcounts = args->recvcounts;
+  const size_t* recvdispls = args->recvdispls;
+  size_t eltSize = args->eltSize;
+
+  if (sendcounts == NULL || recvcounts == NULL) {
+    return ncclInvalidArgument;
+  }
+  uint8_t* mySendBuff = (uint8_t*)args->sendBuff;
+  uint8_t* myRecvBuff = (uint8_t*)args->recvBuff;
+  void* peerRecvBuff;
+  size_t offset;
+  struct ncclCeBatchOpsParams batchOpsParams = {};
+  size_t total_send_bytes = 0;
+
+  // Allocate temporary displacement arrays if NULL (for contiguous case)
+  size_t* tmpSendDispls = nullptr;
+  size_t* tmpRecvDispls = nullptr;
+  size_t* recvdisplsAll = nullptr;
+
+  NCCLCHECKGOTO(ncclCeInitBatchOpsParams(&batchOpsParams, comm->nRanks), ret, fail);
+
+  // If displacements are NULL, calculate them from counts (contiguous packing)
+  if (senddispls == NULL && sendcounts != NULL) {
+    NCCLCHECKGOTO(ncclCalloc(&tmpSendDispls, comm->nRanks), ret, fail);
+    size_t offset = 0;
+    for (int r = 0; r < comm->nRanks; r++) {
+      tmpSendDispls[r] = offset;
+      offset += sendcounts[r];
+    }
+    senddispls = tmpSendDispls;
+  }
+
+  if (recvdispls == NULL && recvcounts != NULL) {
+    NCCLCHECKGOTO(ncclCalloc(&tmpRecvDispls, comm->nRanks), ret, fail);
+    size_t offset = 0;
+    for (int r = 0; r < comm->nRanks; r++) {
+      tmpRecvDispls[r] = offset;
+      offset += recvcounts[r];
+    }
+    recvdispls = tmpRecvDispls;
+  }
+
+  // If user provided recvdispls_at_peers, use it (no allgather). Otherwise allgather recvdispls.
+  // recvdisplsAll[d*nRanks + s] = at rank d, recvdispls[s] = offset in d's recvbuf for data from rank s.
+  if (args->recvdispls_at_peers == NULL && comm->nRanks > 1) {
+    NCCLCHECKGOTO(ncclCalloc(&recvdisplsAll, comm->nRanks * comm->nRanks), ret, fail);
+    memcpy(recvdisplsAll + comm->rank * comm->nRanks, recvdispls, comm->nRanks * sizeof(size_t));
+    NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, recvdisplsAll, comm->nRanks * sizeof(size_t)), ret, fail);
+  }
+
+  // Ensure all ranks are ready before starting transfers
+  NCCLCHECKGOTO(ncclMemOpSync(comm, args, stream), ret, fail);
+
+  // Copy data to other ranks with variable chunk sizes
+  for (int r = 0; r < comm->nRanks; r++) {
+    int dstRank = (comm->rank + r) % comm->nRanks;
+    size_t sendBytes = sendcounts[dstRank] * eltSize;
+
+    total_send_bytes += sendBytes;
+
+    if (sendBytes > 0) {
+      // Calculate source pointer using displacement
+      uint8_t* srcPtr = mySendBuff + senddispls[dstRank] * eltSize;
+
+      if (dstRank == comm->rank) {
+        // Local copy: our recvbuf stores data from rank i at recvdispls[i]; "own" = recvdispls[rank]
+        uint8_t* dstPtr = myRecvBuff + recvdispls[comm->rank] * eltSize;
+        batchOpsParams.srcs[batchOpsParams.numOps] = (void*)srcPtr;
+        batchOpsParams.dsts[batchOpsParams.numOps] = (void*)dstPtr;
+        batchOpsParams.sizes[batchOpsParams.numOps] = sendBytes;
+        batchOpsParams.numOps++;
+      } else {
+        // Remote copy: write at dstRank's recv buffer.
+        // We need: offset (elements) in dstRank's recvbuf where dstRank stores data from *this* rank.
+        // recvdispls_at_peers[d] = that offset for peer d; recvdisplsAll[d*nRanks + me] = same from allgather.
+        size_t peerRecvDispl = args->recvdispls_at_peers ? args->recvdispls_at_peers[dstRank] : (recvdisplsAll ? recvdisplsAll[dstRank * comm->nRanks + comm->rank] : recvdispls[comm->rank]);
+        offset = peerRecvDispl * eltSize;
+        NCCLCHECKGOTO(ncclDevrGetLsaRankPtr(comm, args->recvWin, offset, dstRank, &peerRecvBuff), ret, fail);
+        batchOpsParams.srcs[batchOpsParams.numOps] = (void*)srcPtr;
+        batchOpsParams.dsts[batchOpsParams.numOps] = (void*)peerRecvBuff;
+        batchOpsParams.sizes[batchOpsParams.numOps] = sendBytes;
+        batchOpsParams.numOps++;
+      }
+    }
+  }
+
+  // Check if we need to perform intra-batch synchronization
+  batchOpsParams.intraBatchSync = (batchOpsParams.numOps > comm->ceColl.intraBatchSyncFreq &&
+                                   total_send_bytes >= comm->ceColl.intraBatchSyncMsgThreshold);
+
+  // Launch the batch operations
+  NCCLCHECKGOTO(ncclCeLaunchBatchOps(comm, args, &batchOpsParams, stream), ret, fail);
+
+  // Ensure all transfers are complete across all ranks
+  NCCLCHECKGOTO(ncclMemOpSync(comm, args, stream), ret, fail);
+
+exit:
+  if (tmpSendDispls) free(tmpSendDispls);
+  if (tmpRecvDispls) free(tmpRecvDispls);
+  if (recvdisplsAll) free(recvdisplsAll);
+  ncclCeFreeBatchOpsParams(&batchOpsParams);
+  return ret;
+fail:
+  goto exit;
+}
+
 ncclResult_t ncclCeScatter(struct ncclComm* comm, struct ncclCeCollArgs* args, cudaStream_t stream) {
   ncclResult_t ret = ncclSuccess;
 
@@ -673,6 +792,11 @@ ncclResult_t ncclLaunchCeColl(struct ncclComm* comm, struct ncclKernelPlan* plan
       break;
     case ncclFuncAlltoAll:
       NCCLCHECKGOTO(ncclCeAlltoAll(comm, args, stream),
+                    ret, fail);
+      break;
+    case ncclFuncAlltoAllv:
+      // AlltoAllv has dedicated implementation for variable-length support
+      NCCLCHECKGOTO(ncclCeAlltoAllv(comm, args, stream),
                     ret, fail);
       break;
     case ncclFuncScatter:

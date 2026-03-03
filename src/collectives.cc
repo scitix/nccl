@@ -15,6 +15,7 @@ const char* ncclFuncToString(ncclFunc_t fn) {
   case ncclFuncAllGather: return "AllGather";
   case ncclFuncAllReduce: return "AllReduce";
   case ncclFuncAlltoAll: return "AlltoAll";
+  case ncclFuncAlltoAllv: return "AlltoAllv";
   case ncclFuncBroadcast: return "Broadcast";
   case ncclFuncGather: return "Gather";
   case ncclFuncRecv: return "Recv";
@@ -104,6 +105,46 @@ ncclResult_t ncclAlltoAll(const void* sendbuff, void* recvbuff, size_t count,
   struct ncclInfo info = { ncclFuncAlltoAll, "AlltoAll",
     sendbuff, recvbuff, count, datatype, ncclSum, 0, comm, stream, /* Args */
     ALLTOALL_CHUNKSTEPS, ALLTOALL_SLICESTEPS };
+  return ncclEnqueueCheck(&info);
+}
+
+NCCL_API(ncclResult_t, ncclAlltoAllv, const void* sendbuff,
+    const size_t* sendcounts, const size_t* senddispls,
+    void* recvbuff,
+    const size_t* recvcounts, const size_t* recvdispls,
+    const size_t* recvdispls_at_peers,
+    ncclDataType_t datatype, ncclComm* comm, cudaStream_t stream);
+ncclResult_t ncclAlltoAllv(const void* sendbuff,
+    const size_t* sendcounts, const size_t* senddispls,
+    void* recvbuff,
+    const size_t* recvcounts, const size_t* recvdispls,
+    const size_t* recvdispls_at_peers,
+    ncclDataType_t datatype, ncclComm* comm, cudaStream_t stream) {
+  // Calculate total count for profiling
+  size_t total_send = 0, total_recv = 0;
+  if (comm && sendcounts) {
+    for (int i = 0; i < comm->nRanks; i++) {
+      total_send += sendcounts[i];
+    }
+  }
+  if (comm && recvcounts) {
+    for (int i = 0; i < comm->nRanks; i++) {
+      total_recv += recvcounts[i];
+    }
+  }
+
+  NVTX3_FUNC_WITH_PARAMS(AlltoAllv, NcclNvtxParamsAlltoAll,
+    NVTX3_PAYLOAD(comm ? comm->commHash : 0, total_send * ncclTypeSize(datatype)));
+
+  // Use max to avoid count=0 triggering empty check, or 1 if both are 0
+  size_t count_for_check = (total_send > total_recv) ? total_send : total_recv;
+  if (count_for_check == 0) count_for_check = 1;
+  struct ncclInfo info = { ncclFuncAlltoAllv, "AlltoAllv",
+    sendbuff, recvbuff, count_for_check, datatype, ncclSum, 0, comm, stream, /* Args */
+    ALLTOALL_CHUNKSTEPS, ALLTOALL_SLICESTEPS,
+    0, NULL, 0, 0, 0, /* peerWinOffset, peerWin, sigIdx, ctx, flags */
+    0, NULL, /* nDesc, signalDescs */
+    sendcounts, senddispls, recvcounts, recvdispls, recvdispls_at_peers };
   return ncclEnqueueCheck(&info);
 }
 

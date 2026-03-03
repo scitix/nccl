@@ -961,6 +961,8 @@ ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void* buff, size_t size, nc
     return ncclSuccess;
   }
 
+  WARN("ncclCommWindowRegister: requesting %.2f MB device memory", (double)size / (1024.0 * 1024.0));
+
   ncclResult_t ret = ncclSuccess;
   int saveDev;
   struct ncclDevrRegTask* task;

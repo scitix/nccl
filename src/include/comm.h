@@ -221,6 +221,13 @@ struct ncclTaskColl {
   void* collApiEventHandle;
   void* eventHandle;
   uint8_t nChannels;
+
+  // AlltoAllv only: counts and displacements (MPI_Alltoallv style)
+  const size_t* sendcounts;
+  const size_t* senddispls;
+  const size_t* recvcounts;
+  const size_t* recvdispls;
+  const size_t* recvdispls_at_peers;
 };
 
 

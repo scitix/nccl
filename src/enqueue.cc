@@ -1544,6 +1544,19 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
         plan->ceCollArgs->sendWin = task->sendWin;
         plan->ceCollArgs->recvWin = task->recvWin;
         plan->ceCollArgs->collApiEventHandle = task->collApiEventHandle;
+        if (task->func == ncclFuncAlltoAllv) {
+          plan->ceCollArgs->sendcounts = task->sendcounts;
+          plan->ceCollArgs->senddispls = task->senddispls;
+          plan->ceCollArgs->recvcounts = task->recvcounts;
+          plan->ceCollArgs->recvdispls = task->recvdispls;
+          plan->ceCollArgs->recvdispls_at_peers = task->recvdispls_at_peers;
+        } else {
+          plan->ceCollArgs->sendcounts = NULL;
+          plan->ceCollArgs->senddispls = NULL;
+          plan->ceCollArgs->recvcounts = NULL;
+          plan->ceCollArgs->recvdispls = NULL;
+          plan->ceCollArgs->recvdispls_at_peers = NULL;
+        }
 
         if (comm->rank == 0) {
           const char* nvlsSync = comm->nvlsSupport ? "; CE synchronization with NVLS" : "";
@@ -2675,6 +2688,20 @@ static ncclResult_t ceCollTaskAppend(
   t->sendWin = sendWin;
   t->recvWin = recvWin;
 
+  if (t->func == ncclFuncAlltoAllv) {
+    t->sendcounts = info->sendcounts;
+    t->senddispls = info->senddispls;
+    t->recvcounts = info->recvcounts;
+    t->recvdispls = info->recvdispls;
+    t->recvdispls_at_peers = info->recvdispls_at_peers;
+  } else {
+    t->sendcounts = NULL;
+    t->senddispls = NULL;
+    t->recvcounts = NULL;
+    t->recvdispls = NULL;
+    t->recvdispls_at_peers = NULL;
+  }
+
   ncclIntruQueueEnqueue(&planner->collCeTaskQueue, t);
 
   ncclProfilerStopCollApiEvent();
@@ -2917,11 +2944,15 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
       ncclSymRegType_t winRegType;
       NCCLCHECK(ncclGetSymRegType(sendWin, recvWin, &winRegType));
       bool ceAvailable = ncclCeAvailable(comm, info->coll, info->op, info->datatype, winRegType);
+
+      WARN("%s: CTAPolicy = %d, ceAvailable = %d", ncclFuncToString(info->coll), comm->config.CTAPolicy, ceAvailable);
       if ((comm->config.CTAPolicy & NCCL_CTA_POLICY_ZERO) && ceAvailable) {
+        WARN("using CE collective: %s", ncclFuncToString(info->coll));
         NCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev));
       }
       // Append kernel-based collective
       else {
+        WARN("using kernel collective: %s", ncclFuncToString(info->coll));
         // currently legacy sendrecv needs src and dst buffers to be registered
         // we cannot allow UB if alltoall/scatter/gather fallback to legacy sendrecv
         // when src or dst buffers are not registered
@@ -2941,6 +2972,107 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
             NCCLCHECK(p2pTaskAppend(comm, info, ncclFuncSend, collAPI, (void*)((char*)info->sendbuff+r*info->count*ncclTypeSize(info->datatype)), info->count, info->datatype, r, allowUB));
             NCCLCHECK(p2pTaskAppend(comm, info, ncclFuncRecv, collAPI, (void*)((char*)info->recvbuff+r*info->count*ncclTypeSize(info->datatype)), info->count, info->datatype, r, allowUB));
           }
+        } else if (info->coll == ncclFuncAlltoAllv) {
+          WARN("DEBUG: Entering AlltoAllv branch in taskAppend");
+          // AlltoAllv: MPI_Alltoallv-compatible variable-length all-to-all
+          const size_t* sendcounts = info->sendcounts;
+          const size_t* senddispls = info->senddispls;
+          const size_t* recvcounts = info->recvcounts;
+          const size_t* recvdispls = info->recvdispls;
+          size_t elemSize = ncclTypeSize(info->datatype);
+
+          // Allocate temporary arrays for NULL cases
+          size_t* default_sendcounts = NULL;
+          size_t* default_recvcounts = NULL;
+          size_t* default_senddispls = NULL;
+          size_t* default_recvdispls = NULL;
+
+          // If counts are NULL, use equal split
+          if (sendcounts == NULL || recvcounts == NULL) {
+            size_t total_count = 0;
+            if (sendcounts == NULL && recvcounts == NULL) {
+              WARN("AlltoAllv: both sendcounts and recvcounts are NULL");
+              return ncclInvalidArgument;
+            }
+            // Calculate equal split from the non-NULL counts
+            if (sendcounts == NULL) {
+              for (int r = 0; r < comm->nRanks; r++) total_count += recvcounts[r];
+              total_count /= comm->nRanks;
+            } else {
+              for (int r = 0; r < comm->nRanks; r++) total_count += sendcounts[r];
+              total_count /= comm->nRanks;
+            }
+            if (sendcounts == NULL) {
+              default_sendcounts = (size_t*)malloc(comm->nRanks * sizeof(size_t));
+              for (int r = 0; r < comm->nRanks; r++) default_sendcounts[r] = total_count;
+              sendcounts = default_sendcounts;
+            }
+            if (recvcounts == NULL) {
+              default_recvcounts = (size_t*)malloc(comm->nRanks * sizeof(size_t));
+              for (int r = 0; r < comm->nRanks; r++) default_recvcounts[r] = total_count;
+              recvcounts = default_recvcounts;
+            }
+          }
+
+          // If displacements are NULL, calculate from counts (contiguous packing)
+          if (senddispls == NULL) {
+            default_senddispls = (size_t*)malloc(comm->nRanks * sizeof(size_t));
+            size_t offset = 0;
+            for (int r = 0; r < comm->nRanks; r++) {
+              default_senddispls[r] = offset;
+              offset += sendcounts[r];
+            }
+            senddispls = default_senddispls;
+          }
+
+          if (recvdispls == NULL) {
+            default_recvdispls = (size_t*)malloc(comm->nRanks * sizeof(size_t));
+            size_t offset = 0;
+            for (int r = 0; r < comm->nRanks; r++) {
+              default_recvdispls[r] = offset;
+              offset += recvcounts[r];
+            }
+            recvdispls = default_recvdispls;
+          }
+
+          // Calculate total buffer sizes for registration check
+          size_t total_send_bytes = 0, total_recv_bytes = 0;
+          for (int r = 0; r < comm->nRanks; r++) {
+            size_t send_end = (senddispls[r] + sendcounts[r]) * elemSize;
+            size_t recv_end = (recvdispls[r] + recvcounts[r]) * elemSize;
+            if (send_end > total_send_bytes) total_send_bytes = send_end;
+            if (recv_end > total_recv_bytes) total_recv_bytes = recv_end;
+          }
+
+          NCCLCHECK(ncclRegFind(comm, info->sendbuff, total_send_bytes, &sendReg));
+          NCCLCHECK(ncclRegFind(comm, info->recvbuff, total_recv_bytes, &recvReg));
+          allowUB = captured || (sendReg != NULL && recvReg != NULL);
+
+          // Create p2p tasks using explicit displacements
+          for (int r = 0; r < comm->nRanks; r++) {
+            size_t send_count = sendcounts[r];
+            size_t recv_count = recvcounts[r];
+
+            // Send to rank r
+            if (send_count > 0) {
+              void* send_ptr = (void*)((char*)info->sendbuff + senddispls[r] * elemSize);
+              NCCLCHECK(p2pTaskAppend(comm, info, ncclFuncSend, collAPI, send_ptr,
+                                     send_count, info->datatype, r, allowUB));
+            }
+
+            // Receive from rank r
+            if (recv_count > 0) {
+              void* recv_ptr = (void*)((char*)info->recvbuff + recvdispls[r] * elemSize);
+              NCCLCHECK(p2pTaskAppend(comm, info, ncclFuncRecv, collAPI, recv_ptr,
+                                     recv_count, info->datatype, r, allowUB));
+            }
+          }
+
+          // Free temporary arrays
+          if (default_sendcounts) free(default_sendcounts);
+          if (default_recvcounts) free(default_recvcounts);
+          if (default_senddispls) free(default_senddispls);
+          if (default_recvdispls) free(default_recvdispls);
         } else if (info->coll == ncclFuncGather){
           size_t offset = 0;
           allowUB = captured;

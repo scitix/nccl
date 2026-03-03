@@ -37,6 +37,13 @@ struct ncclInfo {
   // WaitSignal descriptors
   int nDesc;
   ncclWaitSignalDesc_t* signalDescs;
+  // AlltoAllv counts and displacements (MPI_Alltoallv style)
+  const size_t* sendcounts;
+  const size_t* senddispls;
+  const size_t* recvcounts;
+  const size_t* recvdispls;
+  // AlltoAllv optional: recvdispls_at_peers[d] = offset in rank d's recvbuff for data from this rank; NULL = CE allgather
+  const size_t* recvdispls_at_peers;
 };
 
 #endif
